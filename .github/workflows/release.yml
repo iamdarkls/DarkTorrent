@@ -1,16 +1,71 @@
 name: Signed release
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing version tag (matches app version)
-        required: true
+concurrency:
+  group: darktorrent-release
+  cancel-in-progress: false
 permissions:
-  contents: write
+  contents: read
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      release_id: ${{ steps.version.outputs.release_id }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          node -e "const fs=require('fs');const v=require('./package.json').version;if(!/^\\d+\\.\\d+\\.\\d+$/.test(v)||require('./src-tauri/tauri.conf.json').version!==v||!fs.readFileSync('src-tauri/Cargo.toml','utf8').includes('version = \"'+v+'\"'))throw Error('Version mismatch')"
+          tag="v$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | [.id,.draft] | @tsv")
+          if [[ -n "$existing" && "$(cut -f2 <<< "$existing")" == false ]]; then
+            echo "Version already published"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch origin --tags
+          if git rev-parse --verify "refs/tags/$tag" >/dev/null 2>&1; then
+            [[ "$(git rev-list -n1 "$tag")" == "$GITHUB_SHA" ]] || { echo "Tag already points to another commit; bump version"; exit 1; }
+          else
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
+          fi
+          if [[ -z "$existing" ]]; then
+            id=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f name="DarkTorrent $tag" -F draft=true -F prerelease=false --jq .id)
+          else
+            id=$(cut -f1 <<< "$existing")
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+  checks:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: cargo test --all-targets
   release:
+    needs: [prepare, checks]
+    if: needs.prepare.outputs.build == 'true'
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -23,11 +78,11 @@ jobs:
       TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -50,6 +105,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          releaseId: ${{ needs.prepare.outputs.release_id }}
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: DarkTorrent ${{ env.RELEASE_TAG }}
           releaseDraft: true
@@ -57,3 +113,40 @@ jobs:
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }}
+  publish:
+    needs: [prepare, release]
+    if: needs.prepare.outputs.build == 'true' && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Validate release assets and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > release.json
+          python - <<'PY'
+          import json, os
+          r=json.load(open("release.json"))
+          assert r["draft"] and r["tag_name"] == os.environ["RELEASE_TAG"]
+          v=os.environ["RELEASE_TAG"][1:]
+          names={a["name"] for a in r["assets"] if a["state"]=="uploaded" and a["size"]>0}
+          required={f"DarkTorrent_{v}_x64-setup.exe",f"DarkTorrent_{v}_x64_en-US.msi",f"DarkTorrent_{v}_aarch64.dmg",f"DarkTorrent_{v}_amd64.deb",f"DarkTorrent_{v}_amd64.AppImage","DarkTorrent_aarch64.app.tar.gz","latest.json"}
+          required |= {n+".sig" for n in required if n.endswith((".exe",".msi",".AppImage",".tar.gz"))}
+          assert required <= names, f"Missing assets: {required-names}"
+          PY
+          asset_id=$(jq -r '.assets[] | select(.name=="latest.json") | .id' release.json)
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > latest.json
+          python - <<'PY'
+          import json, os
+          m=json.load(open("latest.json"))
+          assert m["version"].lstrip("v")==os.environ["RELEASE_TAG"][1:]
+          for key in ("windows-x86_64","linux-x86_64","darwin-aarch64"):
+              p=m["platforms"][key]
+              assert p["signature"] and p["url"].startswith("https://github.com/"+os.environ["GITHUB_REPOSITORY"]+"/releases/download/"+os.environ["RELEASE_TAG"]+"/")
+          PY
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=true
